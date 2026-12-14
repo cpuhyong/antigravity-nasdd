@@ -1,0 +1,194 @@
+name: Build and Deploy Antigravity CLI to nasdd
+
+on:
+  schedule:
+    # Check official Antigravity CLI manifest every 2 hours
+    - cron: "17 */2 * * *"
+  push:
+    branches:
+      - main
+    paths:
+      - "Dockerfile"
+      - "entrypoint.sh"
+      - ".github/workflows/release-and-deploy.yml"
+  workflow_dispatch:
+    inputs:
+      force_rebuild:
+        description: "Force rebuild and deploy even if current Antigravity version already exists on GHCR"
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: antigravity-nasdd-release
+  cancel-in-progress: false
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository }}
+  MANIFEST_URL: https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_amd64.json
+  NASDD_HOST: 100.116.3.120
+  NASDD_USER: doudou
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    outputs:
+      version: ${{ steps.manifest.outputs.version }}
+      url: ${{ steps.manifest.outputs.url }}
+      sha512: ${{ steps.manifest.outputs.sha512 }}
+      deploy_tag: ${{ steps.decide.outputs.deploy_tag }}
+      should_build: ${{ steps.decide.outputs.should_build }}
+      image_lower: ${{ steps.decide.outputs.image_lower }}
+    steps:
+      - name: Fetch official Antigravity CLI linux_amd64 manifest
+        id: manifest
+        run: |
+          set -euo pipefail
+          json="$(curl -fsSL "${MANIFEST_URL}")"
+          version="$(echo "${json}" | jq -r '.version')"
+          url="$(echo "${json}" | jq -r '.url')"
+          sha512="$(echo "${json}" | jq -r '.sha512')"
+          test -n "${version}" && [ "${version}" != "null" ]
+          test -n "${url}" && [ "${url}" != "null" ]
+          test -n "${sha512}" && [ "${sha512}" != "null" ]
+          echo "version=${version}" >> "${GITHUB_OUTPUT}"
+          echo "url=${url}" >> "${GITHUB_OUTPUT}"
+          echo "sha512=${sha512}" >> "${GITHUB_OUTPUT}"
+          echo "Latest upstream version: ${version}"
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Check whether image build is needed
+        id: decide
+        run: |
+          set -euo pipefail
+          image_lower="$(echo "${IMAGE_NAME}" | tr '[:upper:]' '[:lower:]')"
+          version="${{ steps.manifest.outputs.version }}"
+          short_sha="${GITHUB_SHA::7}"
+          echo "image_lower=${image_lower}" >> "${GITHUB_OUTPUT}"
+
+          exists=false
+          if docker buildx imagetools inspect "${REGISTRY}/${image_lower}:${version}" >/dev/null 2>&1; then
+            exists=true
+          fi
+
+          if [ "${{ github.event_name }}" = "push" ] || [ "${{ inputs.force_rebuild }}" = "true" ]; then
+            echo "should_build=true" >> "${GITHUB_OUTPUT}"
+            if [ "${exists}" = "true" ]; then
+              echo "deploy_tag=${version}-${short_sha}" >> "${GITHUB_OUTPUT}"
+            else
+              echo "deploy_tag=${version}" >> "${GITHUB_OUTPUT}"
+            fi
+          elif [ "${exists}" = "false" ]; then
+            echo "should_build=true" >> "${GITHUB_OUTPUT}"
+            echo "deploy_tag=${version}" >> "${GITHUB_OUTPUT}"
+          else
+            echo "should_build=false" >> "${GITHUB_OUTPUT}"
+            echo "deploy_tag=${version}" >> "${GITHUB_OUTPUT}"
+            echo "Image ${REGISTRY}/${image_lower}:${version} already up to date. Skipping build."
+          fi
+
+  build-and-push:
+    needs: check
+    if: needs.check.outputs.should_build == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build image locally for smoke test
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          tags: antigravity-smoke:test
+          build-args: |
+            AGY_VERSION=${{ needs.check.outputs.version }}
+            AGY_DOWNLOAD_URL=${{ needs.check.outputs.url }}
+            AGY_SHA512=${{ needs.check.outputs.sha512 }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Smoke test built image
+        run: |
+          set -euo pipefail
+          got_ver="$(docker run --rm --entrypoint /usr/local/bin/agy antigravity-smoke:test --version | tr -d '\r\n')"
+          echo "Container agy version: ${got_ver}"
+          test "${got_ver}" = "${{ needs.check.outputs.version }}"
+          docker run --rm --entrypoint /bin/bash antigravity-smoke:test -c \
+            "command -v dbus-daemon && command -v gnome-keyring-daemon && command -v tmux && command -v secret-tool"
+
+      - name: Push immutable version and latest tags to GHCR
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          push: true
+          tags: |
+            ${{ env.REGISTRY }}/${{ needs.check.outputs.image_lower }}:${{ needs.check.outputs.deploy_tag }}
+            ${{ env.REGISTRY }}/${{ needs.check.outputs.image_lower }}:${{ needs.check.outputs.version }}
+            ${{ env.REGISTRY }}/${{ needs.check.outputs.image_lower }}:latest
+          build-args: |
+            AGY_VERSION=${{ needs.check.outputs.version }}
+            AGY_DOWNLOAD_URL=${{ needs.check.outputs.url }}
+            AGY_SHA512=${{ needs.check.outputs.sha512 }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  deploy-nasdd:
+    needs: [check, build-and-push]
+    if: needs.check.outputs.should_build == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Connect to Tailscale (ephemeral tag:ci-deploy)
+        uses: tailscale/github-action@v4
+        with:
+          oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+          oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
+          tags: tag:ci-deploy
+
+      - name: Trigger rolling deploy on nasdd
+        env:
+          DEPLOY_SSH_KEY: ${{ secrets.NASDD_DEPLOY_SSH_KEY }}
+          DEPLOY_TAG: ${{ needs.check.outputs.deploy_tag }}
+        run: |
+          set -euo pipefail
+          if [ -z "${DEPLOY_SSH_KEY}" ]; then
+            echo "::error::Secret NASDD_DEPLOY_SSH_KEY is not configured yet. Add it in GitHub Repository Secrets and re-run."
+            exit 1
+          fi
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "${DEPLOY_SSH_KEY}" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+
+          echo "Deploying tag '${DEPLOY_TAG}' to ${NASDD_USER}@${NASDD_HOST}..."
+          ssh -i ~/.ssh/deploy_key \
+              -o StrictHostKeyChecking=accept-new \
+              -o ConnectTimeout=20 \
+              -o ServerAliveInterval=15 \
+              "${NASDD_USER}@${NASDD_HOST}" \
+              "${DEPLOY_TAG}"
